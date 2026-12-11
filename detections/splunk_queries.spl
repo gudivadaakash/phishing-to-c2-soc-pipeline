@@ -1,0 +1,120 @@
+###############################################################################
+# File:        splunk_queries.spl
+# Project:     End-to-End Phishing-to-C2 Detection & Automated SOAR Triage
+# Purpose:     Production-style SPL detection rules for the simulated
+#              Phishing -> Persistence/Discovery -> C2 attack chain.
+#
+# Data Source: Sysmon (via Splunk_TA_microsoft_sysmon or equivalent),
+#              index assumed as "index=sysmon" / sourcetype="XmlWinEventLog:Sysmon".
+#              Adjust index/sourcetype macros to match your environment.
+#
+# Author:      Gudivada Akash
+###############################################################################
+
+
+###############################################################################
+# QUERY 1: Suspicious Office Application Spawning Script Interpreter
+# MITRE ATT&CK: T1566.001 (Spearphishing Attachment) + T1059.001 (PowerShell)
+# Sysmon Event ID: 1 (Process Create)
+###############################################################################
+
+index=sysmon EventCode=1
+(ParentImage="*\\WINWORD.EXE" OR ParentImage="*\\EXCEL.EXE" OR ParentImage="*\\POWERPNT.EXE" OR ParentImage="*\\OUTLOOK.EXE")
+(Image="*\\powershell.exe" OR Image="*\\cmd.exe" OR Image="*\\wscript.exe" OR Image="*\\cscript.exe" OR Image="*\\mshta.exe")
+| eval attack_technique="T1566.001 + T1059.001"
+| eval alert_name="Office App Spawned Script Interpreter"
+| table _time, Computer, User, ParentImage, Image, CommandLine, Hashes, attack_technique, alert_name
+| sort - _time
+
+# --- False Positive Tuning Notes ---
+# 1. Legitimate mail-merge, macro-driven reporting add-ins (e.g., finance month-end
+#    macros that shell out to PowerShell for CSV exports) will trigger this. Build an
+#    allow-list keyed on (User, ParentImage, Image, CommandLine hash) for known-good
+#    scheduled macro jobs and suppress those specific combinations.
+# 2. IT helpdesk deployment tools that use Office COM automation for patch scripts
+#    can match this pattern — exclude known RMM/deployment service accounts via a
+#    lookup table `known_automation_accounts.csv`.
+# 3. To reduce noise further, raise severity only when CommandLine also contains
+#    encoded/obfuscated indicators, e.g.:
+#       CommandLine="*-enc*" OR CommandLine="*-EncodedCommand*" OR CommandLine="*-nop*"
+#       OR CommandLine="*-w hidden*" OR CommandLine="*IEX*" OR CommandLine="*DownloadString*"
+#    which are rarely present in legitimate business macros.
+
+
+###############################################################################
+# QUERY 2: Scheduled Task Creation Followed by AD/Domain Enumeration
+# MITRE ATT&CK: T1053.005 (Scheduled Task) + T1087 (Account Discovery)
+# Sysmon Event ID: 1 (Process Create)
+###############################################################################
+
+index=sysmon EventCode=1
+(Image="*\\schtasks.exe" OR (Image="*\\powershell.exe" AND CommandLine="*New-ScheduledTask*"))
+| eval stage="persistence"
+| append
+    [ search index=sysmon EventCode=1
+      (Image="*\\net.exe" OR Image="*\\net1.exe" OR Image="*\\nltest.exe" OR Image="*\\dsquery.exe")
+      (CommandLine="*group*" OR CommandLine="*domain_admins*" OR CommandLine="*/domain_trusts*" OR CommandLine="*user*")
+      | eval stage="discovery" ]
+| stats earliest(_time) as first_seen, latest(_time) as last_seen,
+        values(stage) as stages_observed,
+        values(Image) as tools_used,
+        values(CommandLine) as commands,
+        dc(stage) as stage_count
+    by Computer, User
+| where stage_count >= 2
+| eval attack_technique="T1053.005 + T1087"
+| eval alert_name="Scheduled Task Persistence + Domain Enumeration Chain"
+| convert ctime(first_seen) ctime(last_seen)
+| table first_seen, last_seen, Computer, User, stages_observed, tools_used, commands, attack_technique, alert_name
+
+# --- False Positive Tuning Notes ---
+# 1. Legitimate domain admins and helpdesk staff routinely run `net group`,
+#    `dsquery`, and `nltest` for account support tickets — scope this rule to
+#    NON-privileged user accounts (join against an identity/HR lookup of
+#    "Tier 2/3 Admin" accounts and exclude matches).
+# 2. Patch/software deployment tools (SCCM, Intune, Ansible) legitimately create
+#    scheduled tasks at scale — exclude known deployment service accounts and
+#    correlate on LogonId to differentiate interactive vs. service-context execution.
+# 3. The `stats ... where stage_count >= 2` logic intentionally requires BOTH
+#    persistence AND discovery behavior from the same host/user within the
+#    search window to reduce single-event false positives; tune the search
+#    window (e.g., `earliest=-1h`) to match your dwell-time risk tolerance.
+
+
+###############################################################################
+# QUERY 3: Beaconing Behavior to External IP over HTTPS (C2 Detection)
+# MITRE ATT&CK: T1071.001 (Application Layer Protocol: Web Protocols)
+# Sysmon Event ID: 3 (Network Connect)
+###############################################################################
+
+index=sysmon EventCode=3 DestinationPort=443 Initiated="true"
+| where NOT cidrmatch("10.0.0.0/8", DestinationIp)
+    AND NOT cidrmatch("172.16.0.0/12", DestinationIp)
+    AND NOT cidrmatch("192.168.0.0/16", DestinationIp)
+| bin _time span=1m
+| stats count as connection_count, dc(_time) as distinct_minutes,
+        earliest(_time) as first_seen, latest(_time) as last_seen
+    by Computer, Image, DestinationIp
+| eventstats avg(connection_count) as avg_conn, stdev(connection_count) as stdev_conn by Computer, Image
+| eval interval_variance = round(stdev_conn, 2)
+| where connection_count >= 10 AND interval_variance <= 2
+| eval attack_technique="T1071.001"
+| eval alert_name="Low-Variance Periodic Beaconing to External Host"
+| convert ctime(first_seen) ctime(last_seen)
+| table first_seen, last_seen, Computer, Image, DestinationIp, connection_count, interval_variance, attack_technique, alert_name
+| sort - connection_count
+
+# --- False Positive Tuning Notes ---
+# 1. Legitimate SaaS/telemetry clients (Windows Update, O365 clients, antivirus
+#    cloud lookups, Zoom/Teams heartbeats) also beacon at regular intervals —
+#    maintain a `known_saas_destinations.csv` lookup of approved vendor IP
+#    ranges/domains and exclude them, or pivot to TLS SNI/JA3 fingerprinting
+#    if available for higher-fidelity matching.
+# 2. The `interval_variance <= 2` threshold flags unusually *consistent*
+#    timing (a strong C2 beacon indicator); legitimate chatty apps usually
+#    show more jitter. Tune this threshold against a baseline of your own
+#    environment's normal traffic before enabling as a high-severity alert.
+# 3. Always combine this behavioral match with a threat-intel reputation
+#    check (see soar_automation/enrich_and_triage.py) on DestinationIp before
+#    escalating — raw beaconing alone is a medium-confidence indicator, not
+#    a confirmed detection.
